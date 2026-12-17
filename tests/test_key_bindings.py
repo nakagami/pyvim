@@ -1,4 +1,5 @@
 from prompt_toolkit.application.current import set_app
+from prompt_toolkit.key_binding.key_bindings import Binding
 from prompt_toolkit.key_binding.key_processor import KeyPressEvent, KeyPress
 from prompt_toolkit.key_binding.vi_state import InputMode
 
@@ -52,3 +53,36 @@ def test_change_current_line_with_count(editor, editor_buffer):
     assert editor_buffer.buffer.cursor_position == 2
     assert editor.application.vi_state.input_mode == InputMode.INSERT
     assert editor.application.clipboard.get_data().text == "  first line\n  second line"
+
+
+def test_delete_operator_uses_single_undo_step(editor, editor_buffer):
+    setup_test_editor(editor, editor_buffer, "hello world")
+    editor_buffer.buffer.cursor_position = 0
+    editor.application.vi_state.input_mode = InputMode.NAVIGATION
+    editor.application.key_processor._start_timeout = lambda: None
+
+    with set_app(editor.application):
+        editor.application.key_processor.feed_multiple(
+            [KeyPress("d"), KeyPress("w")]
+        )
+        editor.application.key_processor.process_keys()
+
+        assert editor_buffer.buffer.text == "world"
+        editor_buffer.buffer.undo()
+
+    assert editor_buffer.buffer.text == "hello world"
+
+
+def test_key_processor_preserves_repeat_state(editor, editor_buffer):
+    setup_test_editor(editor, editor_buffer, "text")
+    repeat_states = []
+    binding = Binding(
+        ("x",),
+        handler=lambda event: repeat_states.append(event.is_repeat),
+    )
+
+    with set_app(editor.application):
+        editor.application.key_processor._call_handler(binding, [KeyPress("x")])
+        editor.application.key_processor._call_handler(binding, [KeyPress("x")])
+
+    assert repeat_states == [False, True]

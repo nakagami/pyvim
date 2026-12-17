@@ -4,16 +4,10 @@ import unicodedata
 from prompt_toolkit.application import get_app
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.vi_state import CharacterFind, InputMode
-from prompt_toolkit.key_binding.bindings import vi
 from prompt_toolkit.key_binding.bindings.vi import (
     TextObjectType,
     TextObject,
-    Callable,
-    _OF,
-    Filter,
-    Always,
     Keys,
-    vi_waiting_for_text_object_mode,
 )
 from prompt_toolkit.key_binding.key_processor import KeyPressEvent as E
 from prompt_toolkit.clipboard import ClipboardData
@@ -116,91 +110,35 @@ def yank_operator(event: E, text_object: TextObject) -> None:
         copy_to_system_clipboard(clipboard_data.text)
 
 
-def _create_operator_decorator(
-    key_bindings: KeyBindings,
-) -> Callable[..., Callable[[_OF], _OF]]:
-    """
-    Create a decorator that can be used for registering Vi operators.
-    """
-
-    def operator_decorator(
-        *keys: Keys | str, filter: Filter = Always(), eager: bool = False
-    ) -> Callable[[_OF], _OF]:
-        """
-        Register a Vi operator.
-
-        Usage::
-
-            @operator('d', filter=...)
-            def handler(event, text_object):
-                # Do something with the text object here.
-        """
-
-        def decorator(operator_func: _OF) -> _OF:
-            if keys[-1] == "d":
-                operator_func = delete_operator
-            elif keys[-1] == "c":
-                operator_func = change_operator
-            elif keys[-1] == "y":
-                operator_func = yank_operator
-
-            @key_bindings.add(
-                *keys,
-                filter=~vi_waiting_for_text_object_mode & filter & vi_navigation_mode,
-                eager=eager,
-            )
-            def _operator_in_navigation(event: E) -> None:
-                """
-                Handle operator in navigation mode.
-                """
-                # When this key binding is matched, only set the operator
-                # function in the ViState. We should execute it after a text
-                # object has been received.
-                event.app.key_processor._editor.start_edit_command(event)
-                event.app.vi_state.operator_event = event
-                event.app.vi_state.operator_func = operator_func
-                event.app.vi_state.operator_arg = event.arg
-
-            @key_bindings.add(
-                *keys,
-                filter=~vi_waiting_for_text_object_mode & filter & vi_selection_mode,
-                eager=eager,
-            )
-            def _operator_in_selection(event: E) -> None:
-                """
-                Handle operator in selection mode.
-                """
-                buff = event.current_buffer
-                selection_state = buff.selection_state
-
-                if selection_state is not None:
-                    # Create text object from selection.
-                    if selection_state.type == SelectionType.LINES:
-                        text_obj_type = TextObjectType.LINEWISE
-                    elif selection_state.type == SelectionType.BLOCK:
-                        text_obj_type = TextObjectType.BLOCK
-                    else:
-                        text_obj_type = TextObjectType.INCLUSIVE
-
-                    text_object = TextObject(
-                        selection_state.original_cursor_position - buff.cursor_position,
-                        type=text_obj_type,
-                    )
-
-                    # Execute operator.
-                    operator_func(event, text_object)
-
-                    # Quit selection mode.
-                    buff.selection_state = None
-
-            return operator_func
-
-        return decorator
-
-    return operator_decorator
+def get_operator_func(key_sequence):
+    operators = {
+        "d": delete_operator,
+        "c": change_operator,
+        "y": yank_operator,
+    }
+    return operators.get(key_sequence[-1].data)
 
 
-vi.create_operator_decorator = _create_operator_decorator
+def operator_in_selection(event: E) -> None:
+    operator_func = get_operator_func(event.key_sequence)
+    buff = event.current_buffer
+    selection_state = buff.selection_state
+    if operator_func is None or selection_state is None:
+        return
+
+    if selection_state.type == SelectionType.LINES:
+        text_obj_type = TextObjectType.LINEWISE
+    elif selection_state.type == SelectionType.BLOCK:
+        text_obj_type = TextObjectType.BLOCK
+    else:
+        text_obj_type = TextObjectType.INCLUSIVE
+
+    text_object = TextObject(
+        selection_state.original_cursor_position - buff.cursor_position,
+        type=text_obj_type,
+    )
+    operator_func(event, text_object)
+    buff.selection_state = None
 
 
 def create_key_bindings(editor):

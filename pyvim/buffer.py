@@ -1,7 +1,8 @@
 from prompt_toolkit import buffer
+from prompt_toolkit.cache import FastDictCache
 from prompt_toolkit.search import SearchDirection, SearchState
-from prompt_toolkit.document import Document
 
+from .document import Document
 from .utils import getLogger
 
 logger = getLogger()
@@ -9,6 +10,7 @@ logger = getLogger()
 
 class VimBuffer(buffer.Buffer):
     def __init__(self, *args, **kwargs):
+        self._vim_document_cache = FastDictCache(Document, size=10)
         self.editor_buffer = kwargs["editor_buffer"]  # EditorBuffer
         del kwargs["editor_buffer"]
         super().__init__(*args, **kwargs)
@@ -21,6 +23,16 @@ class VimBuffer(buffer.Buffer):
         self._tabstop = None
         self._shiftwidth = None
         self._fileencoding = self.editor_buffer.encoding
+
+    @property
+    def document(self):
+        return self._vim_document_cache[
+            self.text, self.cursor_position, self.selection_state
+        ]
+
+    @document.setter
+    def document(self, value):
+        buffer.Buffer.document.fset(self, value)
 
     def _search(
         self,
