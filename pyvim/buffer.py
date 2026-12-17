@@ -198,10 +198,7 @@ class VimBuffer(buffer.Buffer):
         }
 
     def undo(self):
-        text = self.text
         super().undo()
-        if self.text != text:
-            self._undo_stack.append((text, self.cursor_position))
 
     def start_completion(self, *args, **kwargs):
         logger.debug("start_completion()")

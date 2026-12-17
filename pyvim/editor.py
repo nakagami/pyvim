@@ -157,8 +157,16 @@ class Editor(object):
         self.last_substitute_text = ""
 
         self._last_edit_command = []
-        self._last_edit_command_arg = None
+        self._last_edit_command_arg = 1
+        self._edit_command_before_start = None
         self._in_edit_command = False
+        self._finish_edit_command_after_key = False
+        self._pending_register = None
+        self._pending_register_keys = []
+        self._pending_register_count = []
+        self._pending_register_operator = None
+        self._skip_next_edit_append = False
+        self._skip_current_edit_key = False
 
     def load_initial_files(
         self, locations, in_tab_pages=False, hsplit=False, vsplit=False
@@ -351,14 +359,22 @@ class Editor(object):
         self.command_buffer.reset(append_to_history=append_to_history)
 
     def start_edit_command(self, event=None):
+        if not self._in_edit_command:
+            self._edit_command_before_start = (
+                self._last_edit_command[:],
+                self._last_edit_command_arg,
+            )
         if event:
             self._last_edit_command = event.key_sequence[:]
-            self._last_edit_command_arg = event.arg
+            self._last_edit_command_arg = event.arg or 1
+            self._skip_current_edit_key = True
         else:
             self._last_edit_command = []
             self._last_edit_command_arg = 1
+            self._skip_current_edit_key = False
         self.application.current_buffer.save_to_undo_stack()
         self._in_edit_command = True
+        self._finish_edit_command_after_key = False
         logger.debug(
             f"start_edit_command():{self.application.vi_state.input_mode}:{event}"
         )
@@ -396,6 +412,33 @@ class Editor(object):
             )
             logger.debug(self._last_edit_command)
         self._in_edit_command = False
+        self._finish_edit_command_after_key = False
+        self._edit_command_before_start = None
+
+    def cancel_edit_command(self):
+        if self._edit_command_before_start is not None:
+            (
+                self._last_edit_command,
+                self._last_edit_command_arg,
+            ) = self._edit_command_before_start
+            self._edit_command_before_start = None
+        self._in_edit_command = False
+        self._finish_edit_command_after_key = False
+        self._skip_next_edit_append = False
+        self._skip_current_edit_key = False
+        self._pending_register = None
+        self._pending_register_keys = []
+        self._pending_register_count = []
+        self._pending_register_operator = None
+
+        vi_state = self.application.vi_state
+        for name in (
+            "operator_func",
+            "operator_event",
+            "operator_register",
+            "operator_arg",
+        ):
+            setattr(vi_state, name, None)
 
     def last_edit_command(self):
         key_event_list = []
@@ -413,11 +456,14 @@ class Editor(object):
 
     def replay_edit_command(self):
         logger.debug("replay_edit_command() start")
-        if not self._last_edit_command_arg:
+        if not self._last_edit_command:
             return
+        replay = []
         if self._last_edit_command_arg != 1:
-            self.application.key_processor.feed_multiple(
-                [KeyPress(c, data=c) for c in str(self._last_edit_command_arg)]
+            replay.extend(
+                KeyPress(c, data=c)
+                for c in str(self._last_edit_command_arg)
             )
-        self.application.key_processor.feed_multiple(self.last_edit_command())
+        replay.extend(self.last_edit_command())
+        self.application.key_processor.feed_multiple(replay, first=True)
         logger.debug("replay_edit_command() end")

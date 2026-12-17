@@ -1,6 +1,7 @@
 import os
 import string
 import unicodedata
+from types import SimpleNamespace
 from prompt_toolkit.application import get_app
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.vi_state import CharacterFind, InputMode
@@ -9,7 +10,7 @@ from prompt_toolkit.key_binding.bindings.vi import (
     TextObject,
     Keys,
 )
-from prompt_toolkit.key_binding.key_processor import KeyPressEvent as E
+from prompt_toolkit.key_binding.key_processor import KeyPress, KeyPressEvent as E
 from prompt_toolkit.clipboard import ClipboardData
 from prompt_toolkit.filters import Condition, has_focus, is_read_only
 from prompt_toolkit.filters.app import (
@@ -25,7 +26,7 @@ from prompt_toolkit.selection import PasteMode, SelectionType
 
 from .vi import create_text_object_decorator
 from .document import Document
-from .word_motion import w_forward, b_backward, e_forward
+from .word_motion import _char_class, w_forward, b_backward, e_forward
 from .commands.commands import write_and_quit, quit
 from .clipboard import copy_to_system_clipboard
 
@@ -34,6 +35,20 @@ __all__ = ("create_key_bindings",)
 
 
 vi_register_names = string.ascii_lowercase + "0123456789"
+
+
+def _clear_operator(event: E) -> None:
+    vi_state = event.app.vi_state
+    vi_state.operator_func = None
+    vi_state.operator_event = None
+    vi_state.operator_register = None
+    vi_state.operator_arg = None
+    event.app.key_processor._editor._pending_register_operator = None
+
+
+def _finish_operator(event: E) -> None:
+    _clear_operator(event)
+    event.app.key_processor._editor._finish_edit_command_after_key = True
 
 
 def _get_register_event(event: E) -> E:
@@ -53,61 +68,390 @@ def _get_register_event(event: E) -> E:
     return event
 
 
-def delete_operator(event: E, text_object: TextObject) -> None:
+def _operator_key(event: E) -> str | None:
+    vi_state = event.app.vi_state
+    operator_event = getattr(vi_state, "operator_event", None)
+    if operator_event is not None and operator_event.key_sequence:
+        return operator_event.key_sequence[-1].data
+    if event.key_sequence:
+        return event.key_sequence[-1].data
+    return None
+
+
+def _register_name(event: E) -> str | None:
+    vi_state = event.app.vi_state
+    register = getattr(vi_state, "operator_register", None)
+    if register is not None:
+        return register
+
     reg_event = _get_register_event(event)
-    with_register = len(reg_event.key_sequence) > 1
-    clipboard_data = None
+    sequence = getattr(reg_event, "key_sequence", ())
+    if len(sequence) > 1 and sequence[0].data == '"':
+        return sequence[1].data
+    return None
+
+
+def _store_clipboard_data(event: E, clipboard_data, register: str | None = None) -> None:
+    if clipboard_data is None or register == "_":
+        return
+
+    if register is not None and register in vi_register_names:
+        event.app.vi_state.named_registers[register] = clipboard_data
+
+    event.app.clipboard.set_data(clipboard_data)
+
+
+def _linewise_rows(text_object: TextObject, buff) -> tuple[int, int]:
+    selection = getattr(text_object, "_selection_state", None)
+    if selection is not None:
+        if selection.type == SelectionType.LINES:
+            start_row = buff.document.translate_index_to_position(
+                selection.original_cursor_position
+            )[0]
+            end_row = buff.document.translate_index_to_position(
+                buff.cursor_position
+            )[0]
+            return tuple(sorted((start_row, end_row)))
+        start, end = sorted(
+            [selection.original_cursor_position, buff.cursor_position]
+        )
+    else:
+        start, end = text_object.operator_range(buff.document)
+        start += buff.cursor_position
+        end += buff.cursor_position
+
+    start_row = buff.document.translate_index_to_position(start)[0]
+    if text_object.type == TextObjectType.LINEWISE:
+        end_row = buff.document.translate_index_to_position(end)[0]
+    elif end > start:
+        end_row = buff.document.translate_index_to_position(end - 1)[0]
+    else:
+        end_row = start_row
+    return start_row, end_row
+
+
+def _visual_replay_keys(event: E, buff, operator: str) -> list[KeyPress]:
+    selection = buff.selection_state
+    start = selection.original_cursor_position
+    end = buff.cursor_position
+    start_row, start_col = buff.document.translate_index_to_position(
+        min(start, end)
+    )
+    end_row, end_col = buff.document.translate_index_to_position(
+        max(start, end)
+    )
+
+    if selection.type == SelectionType.LINES:
+        keys = [KeyPress("V", data="V")]
+        keys.extend(
+            KeyPress("j", data="j")
+            for _ in range(abs(end_row - start_row))
+        )
+    else:
+        if selection.type == SelectionType.BLOCK:
+            mode = Keys.ControlV
+        else:
+            mode = "v"
+        keys = [KeyPress(mode, data=mode if isinstance(mode, str) else "")]
+        keys.extend(
+            KeyPress("j", data="j")
+            for _ in range(abs(end_row - start_row))
+        )
+        horizontal_delta = end_col - start_col
+        keys.extend(
+            KeyPress("l", data="l")
+            for _ in range(abs(horizontal_delta))
+        )
+
+    register = _register_name(event)
+    if register is not None:
+        keys.extend(
+            [
+                KeyPress('"', data='"'),
+                KeyPress(register, data=register),
+            ]
+        )
+    keys.append(KeyPress(operator, data=operator))
+    return keys
+
+
+def _linewise_edit(
+    buff,
+    start_row: int,
+    end_row: int,
+    change: bool,
+) -> tuple[Document, object]:
+    lines = buff.document.lines
+    start_row = max(0, min(start_row, len(lines) - 1))
+    end_row = max(start_row, min(end_row, len(lines) - 1))
+    deleted = lines[start_row : end_row + 1]
+    before = lines[:start_row]
+    after = lines[end_row + 1 :]
+
+    if change:
+        first = deleted[0] if deleted else ""
+        indent = first[: len(first) - len(first.lstrip(" "))]
+        new_lines = before + [indent] + after
+        cursor_position = (
+            len("\n".join(before)) + (1 if before else 0) + len(indent)
+        )
+    else:
+        new_lines = before + after
+        if after:
+            first_after = after[0]
+            if first_after == "" and len(after) == 1 and before:
+                last = before[-1]
+                cursor_position = len("\n".join(before[:-1])) + (
+                    1 if len(before) > 1 else 0
+                )
+                cursor_position += len(last) - len(last.lstrip(" "))
+            else:
+                cursor_position = (
+                    len("\n".join(before)) + (1 if before else 0)
+                    + len(first_after)
+                    - len(first_after.lstrip(" "))
+                )
+        elif before:
+            last = before[-1]
+            cursor_position = len("\n".join(before[:-1])) + (
+                1 if len(before) > 1 else 0
+            )
+            cursor_position += len(last) - len(last.lstrip(" "))
+        else:
+            cursor_position = 0
+
+    new_text = "\n".join(new_lines)
+    return (
+        Document(new_text, cursor_position=min(cursor_position, len(new_text))),
+        ClipboardData("\n".join(deleted), SelectionType.LINES),
+    )
+
+
+def _cut_block(text_object: TextObject, buff):
+    selection = getattr(text_object, "_selection_state", None)
+    if selection is not None:
+        start, end = sorted(
+            [selection.original_cursor_position, buff.cursor_position]
+        )
+    else:
+        start, end = text_object.operator_range(buff.document)
+        start += buff.cursor_position
+        end += buff.cursor_position
+
+    start_row, start_col = buff.document.translate_index_to_position(start)
+    end_row, end_col = buff.document.translate_index_to_position(end)
+    from_col, to_col = sorted((start_col, end_col))
+    lines = list(buff.document.lines)
+    cut_parts = []
+
+    for row in range(start_row, end_row + 1):
+        line = lines[row]
+        if from_col > len(line):
+            cut_parts.append("")
+            continue
+        line_end = min(len(line), to_col + 1)
+        cut_parts.append(line[from_col:line_end])
+        lines[row] = line[:from_col] + line[line_end:]
+
+    remaining = "\n".join(lines)
+    new_cursor = buff.document.translate_row_col_to_index(start_row, min(from_col, len(lines[start_row])))
+    return (
+        Document(remaining, cursor_position=min(new_cursor, len(remaining))),
+        ClipboardData("\n".join(cut_parts), SelectionType.BLOCK),
+    )
+
+
+def _cut_text_object(text_object: TextObject, buff):
+    selection = getattr(text_object, "_selection_state", None)
+    if selection is not None and selection.type == SelectionType.CHARACTERS:
+        start, end = sorted(
+            [selection.original_cursor_position, buff.cursor_position]
+        )
+        if start > end:
+            return None, None, None
+        return (
+            Document(
+                buff.text[:start] + buff.text[end + 1 :],
+                cursor_position=start,
+            ),
+            ClipboardData(buff.text[start : end + 1], SelectionType.CHARACTERS),
+            start,
+        )
+
+    if text_object.type == TextObjectType.LINEWISE:
+        start_row, end_row = _linewise_rows(text_object, buff)
+        document, clipboard_data = _linewise_edit(
+            buff, start_row, end_row, change=False
+        )
+        start = buff.document.translate_row_col_to_index(
+            start_row,
+            min(buff.document.cursor_position_col, len(buff.document.lines[start_row])),
+        )
+        return document, clipboard_data, start
+
+    if text_object.type == TextObjectType.BLOCK:
+        document, clipboard_data = _cut_block(text_object, buff)
+        start, _ = sorted(
+            [
+                getattr(
+                    getattr(text_object, "_selection_state", None),
+                    "original_cursor_position",
+                    buff.cursor_position + text_object.operator_range(buff.document)[0],
+                ),
+                buff.cursor_position,
+            ]
+        )
+        return document, clipboard_data, start
+
+    start, end = text_object.operator_range(buff.document)
+    start += buff.cursor_position
+    end += buff.cursor_position
+    if start >= end:
+        return None, None, None
+
+    return (
+        Document(
+            buff.text[:start] + buff.text[end:],
+            cursor_position=start,
+        ),
+        ClipboardData(buff.text[start:end], SelectionType.CHARACTERS),
+        start,
+    )
+
+
+def delete_operator(event: E, text_object: TextObject) -> None:
     buff = event.current_buffer
+    if text_object is None:
+        _finish_operator(event)
+        return
 
-    if text_object:
-        new_document, clipboard_data = text_object.cut(buff)
-        buff.document = new_document
+    if hasattr(text_object, "_line_end_count"):
+        _line_end_operator(
+            event,
+            text_object._line_end_count,
+            _operator_key(event) == "c",
+        )
+        return
 
-    # Set deleted/changed text to clipboard or named register.
-    if clipboard_data and clipboard_data.text:
-        if with_register:
-            reg_name = reg_event.key_sequence[1].data
-            if reg_name in vi_register_names:
-                event.app.vi_state.named_registers[reg_name] = clipboard_data
-                return
-        event.app.clipboard.set_data(clipboard_data)
+    new_document, clipboard_data, _ = _cut_text_object(text_object, buff)
+    if new_document is None:
+        _finish_operator(event)
+        return
+    buff.document = new_document
+    _store_clipboard_data(event, clipboard_data, _register_name(event))
+    _finish_operator(event)
 
 
 def change_operator(event: E, text_object: TextObject) -> None:
-    reg_event = _get_register_event(event)
-    with_register = len(reg_event.key_sequence) > 1
-    clipboard_data = None
     buff = event.current_buffer
+    if text_object is None:
+        _finish_operator(event)
+        return
 
-    if text_object:
-        new_document, clipboard_data = text_object.cut(buff)
+    if text_object.type == TextObjectType.LINEWISE:
+        start_row, end_row = _linewise_rows(text_object, buff)
+        new_document, clipboard_data = _linewise_edit(
+            buff, start_row, end_row, change=True
+        )
+        buff.document = new_document
+    else:
+        new_document, clipboard_data, _ = _cut_text_object(text_object, buff)
+        if new_document is None:
+            _clear_operator(event)
+            event.app.vi_state.input_mode = InputMode.INSERT
+            return
         buff.document = new_document
 
-    # Set deleted/changed text to clipboard or named register.
-    if clipboard_data and clipboard_data.text:
-        if with_register:
-            reg_name = reg_event.key_sequence[1].data
-            if reg_name in vi_register_names:
-                event.app.vi_state.named_registers[reg_name] = clipboard_data
-        else:
-            event.app.clipboard.set_data(clipboard_data)
+    _store_clipboard_data(event, clipboard_data, _register_name(event))
+    event.app.vi_state.operator_register = None
+    event.app.vi_state.operator_event = None
+    event.app.vi_state.operator_arg = None
+    event.app.key_processor._editor._pending_register_operator = None
 
     # Back to insert mode in case of 'change'.
-    if text_object:
-        event.app.vi_state.input_mode = InputMode.INSERT
+    event.app.vi_state.input_mode = InputMode.INSERT
 
 
 def yank_operator(event: E, text_object: TextObject) -> None:
-    _, clipboard_data = text_object.cut(event.current_buffer)
-    if clipboard_data.text:
-        reg_event = _get_register_event(event)
-        if len(reg_event.key_sequence) > 1:
-            reg_name = reg_event.key_sequence[1].data
-            if reg_name in vi_register_names:
-                event.app.vi_state.named_registers[reg_name] = clipboard_data
-                return
-        event.app.clipboard.set_data(clipboard_data)
+    buff = event.current_buffer
+    if text_object is None:
+        _finish_operator(event)
+        return
+    new_document, clipboard_data, start = _cut_text_object(text_object, buff)
+    if clipboard_data is None:
+        _finish_operator(event)
+        return
+    buff.cursor_position = min(start, len(buff.text))
+    _store_clipboard_data(event, clipboard_data, _register_name(event))
+    if _register_name(event) != "_" and clipboard_data.text:
         copy_to_system_clipboard(clipboard_data.text)
+    event.app.vi_state.operator_register = None
+    event.app.vi_state.operator_event = None
+    event.app.vi_state.operator_arg = None
+    event.app.key_processor._editor._pending_register_operator = None
+    event.app.key_processor._editor._finish_edit_command_after_key = True
+
+
+def _line_end_operator(event: E, count: int, change: bool) -> None:
+    buff = event.current_buffer
+    lines = buff.document.lines
+    row = buff.document.cursor_position_row
+    col = buff.document.cursor_position_col
+    target_row = min(row + max(1, count) - 1, len(lines) - 1)
+    prefix = lines[row][:col]
+    if not change and count == 1 and not lines[row][col:]:
+        _finish_operator(event)
+        return
+    after = lines[target_row + 1 :]
+
+    deleted_lines = [lines[row][col:]] + lines[row + 1 : target_row + 1]
+    deleted = "\n".join(deleted_lines)
+
+    before = lines[:row]
+    if change or count == 1 or prefix:
+        new_lines = before + [prefix] + after
+    else:
+        new_lines = before + after
+
+    new_text = "\n".join(new_lines)
+    cursor_row = len(before) if (change or count == 1 or prefix) else len(before)
+    if not new_lines:
+        cursor_position = 0
+    else:
+        cursor_row = min(cursor_row, len(new_lines) - 1)
+        cursor_position = Document(new_text).translate_row_col_to_index(
+            cursor_row, min(len(prefix), len(new_lines[cursor_row]))
+        )
+
+    buff.document = Document(new_text, cursor_position=cursor_position)
+    clipboard_data = ClipboardData(deleted, SelectionType.CHARACTERS)
+    _store_clipboard_data(event, clipboard_data, _register_name(event))
+    event.app.vi_state.operator_register = None
+    event.app.vi_state.operator_event = None
+    event.app.vi_state.operator_arg = None
+
+    if change:
+        event.app.vi_state.input_mode = InputMode.INSERT
+    else:
+        event.app.key_processor._editor._finish_edit_command_after_key = True
+
+
+def _yank_lines(event: E, count: int) -> None:
+    buff = event.current_buffer
+    lines = buff.document.lines
+    row = buff.document.cursor_position_row
+    end_row = min(row + max(1, count), len(lines))
+    clipboard_data = ClipboardData(
+        "\n".join(lines[row:end_row]), SelectionType.LINES
+    )
+    buff.cursor_position = buff.document.translate_row_col_to_index(
+        row, buff.document.cursor_position_col
+    )
+    _store_clipboard_data(event, clipboard_data, _register_name(event))
+    if _register_name(event) != "_" and clipboard_data.text:
+        copy_to_system_clipboard(clipboard_data.text)
+    event.app.vi_state.operator_register = None
+    event.app.key_processor._editor._finish_edit_command_after_key = True
 
 
 def get_operator_func(key_sequence):
@@ -126,6 +470,13 @@ def operator_in_selection(event: E) -> None:
     if operator_func is None or selection_state is None:
         return
 
+    editor = event.app.key_processor._editor
+    operator = event.key_sequence[-1].data
+    if operator != "y":
+        editor.start_edit_command(event)
+        editor._last_edit_command = _visual_replay_keys(event, buff, operator)
+        editor._skip_current_edit_key = True
+
     if selection_state.type == SelectionType.LINES:
         text_obj_type = TextObjectType.LINEWISE
     elif selection_state.type == SelectionType.BLOCK:
@@ -137,6 +488,7 @@ def operator_in_selection(event: E) -> None:
         selection_state.original_cursor_position - buff.cursor_position,
         type=text_obj_type,
     )
+    text_object._selection_state = selection_state
     operator_func(event, text_object)
     buff.selection_state = None
 
@@ -165,19 +517,288 @@ def create_key_bindings(editor):
     in_insert_mode = vi_insert_mode & vi_buffer_focussed
     in_navigation_mode = vi_navigation_mode & vi_buffer_focussed
 
+    @Condition
+    def pending_register():
+        return editor._pending_register is not None
+
+    @Condition
+    def pending_register_operator():
+        return editor._pending_register_operator is not None
+
+    @Condition
+    def operator_navigation_mode():
+        return (
+            vi_buffer_focussed()
+            and get_app().vi_state.input_mode == InputMode.NAVIGATION
+        )
+
+    def _clear_pending_register():
+        editor._pending_register = None
+        editor._pending_register_keys = []
+        editor._pending_register_count = []
+
+    def _start_registered_operator(event, register, operator, count, keys):
+        vi_state = event.app.vi_state
+        vi_state.operator_register = register
+        vi_state.operator_event = SimpleNamespace(
+            key_sequence=keys
+            + [event.key_sequence[-1]],
+            arg=count,
+        )
+        vi_state.operator_func = get_operator_func([event.key_sequence[-1]])
+        vi_state.operator_arg = count
+        has_command_count = bool(keys and keys[-1].data.isdigit())
+        if operator != "y":
+            editor.start_edit_command(
+                SimpleNamespace(
+                    key_sequence=keys,
+                    arg=1 if has_command_count else count,
+                )
+            )
+
+    @kb.add('"', Keys.Any, filter=in_navigation_mode, eager=True)
+    def _select_register(event: E) -> None:
+        editor._pending_register = {
+            "name": event.key_sequence[1].data,
+            "count": event.arg or 1,
+        }
+        editor._pending_register_keys = event.key_sequence[:]
+        editor._pending_register_count = []
+
+    @kb.add(Keys.Any, filter=in_navigation_mode & pending_register, eager=True)
+    def _registered_command(event: E) -> None:
+        pending = editor._pending_register
+        key = event.data
+        if not isinstance(key, str) or not key:
+            _clear_pending_register()
+            return
+        if key.isdigit() and pending.get("operator") is None:
+            editor._pending_register_count.append(key)
+            return
+
+        count = (
+            int("".join(editor._pending_register_count))
+            if editor._pending_register_count
+            else pending["count"]
+        )
+        register = pending["name"]
+        keys = editor._pending_register_keys + [
+            KeyPress(c, data=c) for c in editor._pending_register_count
+        ]
+        _clear_pending_register()
+
+        if key in "dcy":
+            pending["operator"] = key
+            editor._pending_register_operator = {
+                "name": register,
+                "operator": key,
+                "count": count,
+            }
+            _start_registered_operator(
+                event,
+                register,
+                key,
+                count,
+                keys,
+            )
+            return
+
+        event.app.vi_state.operator_register = register
+        has_command_count = bool(keys and keys[-1].data.isdigit())
+        editor.start_edit_command(
+            SimpleNamespace(
+                key_sequence=keys,
+                arg=1 if has_command_count else count,
+            )
+        )
+
+        if key in ("D", "C"):
+            _line_end_operator(event, count, key == "C")
+        elif key == "x":
+            buff = event.current_buffer
+            delete_count = min(
+                count, len(buff.document.current_line_after_cursor)
+            )
+            if delete_count:
+                deleted = buff.delete(count=delete_count)
+                _store_clipboard_data(
+                    event,
+                    ClipboardData(deleted, SelectionType.CHARACTERS),
+                    register,
+                )
+            event.app.vi_state.operator_register = None
+            editor._finish_edit_command_after_key = True
+
+        elif key == "X":
+            buff = event.current_buffer
+            delete_count = min(
+                count, len(buff.document.current_line_before_cursor)
+            )
+            if delete_count:
+                deleted = buff.delete_before_cursor(count=delete_count)
+                _store_clipboard_data(
+                    event,
+                    ClipboardData(deleted, SelectionType.CHARACTERS),
+                    register,
+                )
+            event.app.vi_state.operator_register = None
+            editor._finish_edit_command_after_key = True
+        elif key == "s":
+            buff = event.current_buffer
+            delete_count = min(
+                count, len(buff.document.current_line_after_cursor)
+            )
+            if delete_count:
+                deleted = buff.delete(count=delete_count)
+                _store_clipboard_data(
+                    event,
+                    ClipboardData(deleted, SelectionType.CHARACTERS),
+                    register,
+                )
+            event.app.vi_state.operator_register = None
+            event.app.vi_state.input_mode = InputMode.INSERT
+        elif key in ("p", "P"):
+            data = event.app.vi_state.named_registers.get(register)
+            if data is not None:
+                event.current_buffer.paste_clipboard_data(
+                    data,
+                    count=count,
+                    paste_mode=(
+                        PasteMode.VI_AFTER if key == "p" else PasteMode.VI_BEFORE
+                    ),
+                )
+            event.app.vi_state.operator_register = None
+            editor._finish_edit_command_after_key = True
+        elif key == "Y":
+            _yank_lines(event, count)
+        else:
+            event.app.vi_state.operator_register = None
+            editor._finish_edit_command_after_key = True
+
+    def _registered_line_operator(event: E) -> None:
+        pending = editor._pending_register_operator
+        operator = pending["operator"]
+        event.app.vi_state.operator_register = pending["name"]
+        event.app.vi_state.operator_func = None
+        start_row = event.current_buffer.document.cursor_position_row
+        end_row = min(
+            start_row + pending["count"] - 1,
+            len(event.current_buffer.document.lines) - 1,
+        )
+        if operator == "d":
+            new_document, clipboard_data = _linewise_edit(
+                event.current_buffer, start_row, end_row, change=False
+            )
+            event.current_buffer.document = new_document
+            _store_clipboard_data(event, clipboard_data, pending["name"])
+            editor._finish_edit_command_after_key = True
+        elif operator == "c":
+            new_document, clipboard_data = _linewise_edit(
+                event.current_buffer, start_row, end_row, change=True
+            )
+            event.current_buffer.document = new_document
+            _store_clipboard_data(event, clipboard_data, pending["name"])
+            event.app.vi_state.input_mode = InputMode.INSERT
+        else:
+            _yank_lines(event, pending["count"])
+        event.app.vi_state.operator_register = None
+        event.app.vi_state.operator_event = None
+        event.app.vi_state.operator_arg = None
+        editor._pending_register_operator = None
+
+    @kb.add("d", "d", filter=operator_navigation_mode & pending_register_operator)
+    @kb.add("c", "c", filter=operator_navigation_mode & pending_register_operator)
+    @kb.add("y", "y", filter=operator_navigation_mode & pending_register_operator)
+    @kb.add(
+        "d",
+        filter=operator_navigation_mode & pending_register_operator,
+        eager=True,
+    )
+    @kb.add(
+        "c",
+        filter=operator_navigation_mode & pending_register_operator,
+        eager=True,
+    )
+    @kb.add(
+        "y",
+        filter=operator_navigation_mode & pending_register_operator,
+        eager=True,
+    )
+    def _registered_line_operator_binding(event: E) -> None:
+        if editor._pending_register_operator is None:
+            if event.key_sequence[-1].data == "c":
+                _change_current_line(event)
+            elif event.key_sequence[-1].data == "d":
+                _delete_line(event)
+            else:
+                _yank_line(event)
+            return
+        _registered_line_operator(event)
+
+    @kb.add("U", filter=vi_selection_mode)
+    @kb.add("u", filter=vi_selection_mode)
+    def _visual_case(event: E) -> None:
+        buff = event.current_buffer
+        selection = buff.selection_state
+        if selection is None:
+            return
+        ranges = list(buff.document.selection_ranges())
+        if not ranges:
+            buff.selection_state = None
+            return
+        chars = list(buff.text)
+        transform = str.upper if event.key_sequence[-1].data == "U" else str.lower
+        for start, end in ranges:
+            chars[start:end] = [transform(c) for c in chars[start:end]]
+        start = min(start for start, _ in ranges)
+        buff.document = Document("".join(chars), cursor_position=start)
+        buff.selection_state = None
+
+    def _visual_word(event: E, include_trailing_whitespace: bool, word: bool):
+        buff = event.current_buffer
+        selection = buff.selection_state
+        if selection is None:
+            return
+        start, end = buff.document.find_boundaries_of_current_word(
+            WORD=word,
+            include_trailing_whitespace=include_trailing_whitespace,
+        )
+        absolute_start = buff.cursor_position + start
+        absolute_end = buff.cursor_position + end
+        if absolute_end <= absolute_start:
+            return
+        selection.original_cursor_position = absolute_start
+        buff.cursor_position = absolute_end - 1
+
+    @kb.add("i", "w", filter=vi_selection_mode)
+    def _visual_inner_word(event: E) -> None:
+        _visual_word(event, False, False)
+
+    @kb.add("a", "w", filter=vi_selection_mode)
+    def _visual_a_word(event: E) -> None:
+        _visual_word(event, True, False)
+
+    @kb.add("i", "W", filter=vi_selection_mode)
+    def _visual_inner_WORD(event: E) -> None:
+        _visual_word(event, False, True)
+
+    @kb.add("a", "W", filter=vi_selection_mode)
+    def _visual_a_WORD(event: E) -> None:
+        _visual_word(event, True, True)
+
     @kb.add("escape")
     def _back_to_navigation(event: E) -> None:
         """
         Escape goes to vi navigation mode.
         """
-        editor.finish_edit_command(event)
-
         buffer = event.current_buffer
         vi_state = event.app.vi_state
 
         if vi_state.input_mode in (InputMode.INSERT, InputMode.REPLACE):
+            editor.finish_edit_command(event)
             buffer.cursor_position += buffer.document.get_cursor_left_position()
 
+        editor.cancel_edit_command()
         vi_state.input_mode = InputMode.NAVIGATION
 
         if bool(buffer.selection_state):
@@ -208,9 +829,7 @@ def create_key_bindings(editor):
         """
         Yank the whole line and copy to system clipboard.
         """
-        text = "\n".join(event.current_buffer.document.lines_from_current[: event.arg])
-        event.app.clipboard.set_data(ClipboardData(text, SelectionType.LINES))
-        copy_to_system_clipboard(text)
+        _yank_lines(event, event.arg or 1)
 
     @kb.add('"', Keys.Any, "y", "y", filter=vi_navigation_mode)
     def _yank_line_to_register(event: E) -> None:
@@ -219,12 +838,8 @@ def create_key_bindings(editor):
         """
         c = event.key_sequence[1].data
         if c in vi_register_names:
-            text = "\n".join(
-                event.current_buffer.document.lines_from_current[: event.arg]
-            )
-            event.app.vi_state.named_registers[c] = ClipboardData(
-                text, SelectionType.LINES
-            )
+            event.app.vi_state.operator_register = c
+            _yank_lines(event, event.arg or 1)
 
     @kb.add("a", filter=vi_navigation_mode & ~is_read_only)
     # ~IsReadOnly, because we want to stay in navigation mode for
@@ -254,11 +869,7 @@ def create_key_bindings(editor):
         """
         editor.start_edit_command(event)
 
-        buffer = event.current_buffer
-
-        deleted = buffer.delete(count=buffer.document.get_end_of_line_position())
-        event.app.clipboard.set_text(deleted)
-        event.app.vi_state.input_mode = InputMode.INSERT
+        _line_end_operator(event, event.arg or 1, change=True)
 
     @kb.add("c", "c", filter=vi_navigation_mode & ~is_read_only)
     @kb.add("S", filter=vi_navigation_mode & ~is_read_only)
@@ -270,28 +881,16 @@ def create_key_bindings(editor):
 
         buffer = event.current_buffer
         count = event.arg or 1
-
-        lines = buffer.document.lines
-        row = buffer.document.cursor_position_row
-        before = lines[:row]
-        deleted = lines[row : row + count]
-        after = lines[row + count :]
-
-        # We copy the whole line(s).
-        data = ClipboardData("\n".join(deleted), SelectionType.LINES)
-        event.app.clipboard.set_data(data)
-
-        # Preserve indentation of the first line
-        first_line = deleted[0] if deleted else ""
-        indent = first_line[: len(first_line) - len(first_line.lstrip(" "))]
-        new_lines = before + [indent] + after
-        new_text = "\n".join(new_lines)
-
-        cursor_pos = len("\n".join(before)) + (1 if before else 0) + len(indent)
-        buffer.document = Document(
-            text=new_text,
-            cursor_position=cursor_pos,
+        start_row = buffer.document.cursor_position_row
+        new_document, clipboard_data = _linewise_edit(
+            buffer,
+            start_row,
+            min(start_row + count - 1, len(buffer.document.lines) - 1),
+            change=True,
         )
+        buffer.document = new_document
+        _store_clipboard_data(event, clipboard_data, _register_name(event))
+        event.app.vi_state.operator_register = None
         event.app.vi_state.input_mode = InputMode.INSERT
 
     @kb.add("D", filter=vi_navigation_mode)
@@ -299,14 +898,9 @@ def create_key_bindings(editor):
         """
         Delete from cursor position until the end of the line.
         """
-        editor.start_edit_command()
+        editor.start_edit_command(event)
 
-        buffer = event.current_buffer
-        deleted = buffer.delete(count=buffer.document.get_end_of_line_position())
-        event.app.clipboard.set_text(deleted)
-
-        editor.append_edit_command(event.key_sequence[0])
-        editor.finish_edit_command()
+        _line_end_operator(event, event.arg or 1, change=False)
 
     @kb.add("d", "d", filter=vi_navigation_mode)
     def _delete_line(event: E) -> None:
@@ -316,29 +910,17 @@ def create_key_bindings(editor):
         editor.start_edit_command(event)
 
         buffer = event.current_buffer
-
-        # Split string in before/deleted/after text.
-        lines = buffer.document.lines
-        before = lines[: buffer.document.cursor_position_row]
-        deleted = lines[
-            buffer.document.cursor_position_row : buffer.document.cursor_position_row
-            + event.arg
-        ]
-        after = lines[buffer.document.cursor_position_row + event.arg :]
-        # Set text and cursor position.
-        new_text = "\n".join(before + after)
-        buffer.document = Document(
-            text=new_text,
-            # Cursor At the start of the first 'after' line, after the leading whitespace.
-            cursor_position=len(new_text) - len("\n".join(after).lstrip(" ")),
+        start_row = buffer.document.cursor_position_row
+        new_document, clipboard_data = _linewise_edit(
+            buffer,
+            start_row,
+            min(start_row + (event.arg or 1) - 1, len(buffer.document.lines) - 1),
+            change=False,
         )
-
-        # Set clipboard data
-        event.app.clipboard.set_data(
-            ClipboardData("\n".join(deleted), SelectionType.LINES)
-        )
-
-        editor.finish_edit_command()
+        buffer.document = new_document
+        _store_clipboard_data(event, clipboard_data, _register_name(event))
+        event.app.vi_state.operator_register = None
+        editor._finish_edit_command_after_key = True
 
     @kb.add("i", filter=vi_navigation_mode & ~is_read_only)
     def _i(event: E) -> None:
@@ -463,8 +1045,14 @@ def create_key_bindings(editor):
         """
         editor.start_edit_command()
 
-        text = event.current_buffer.delete(count=event.arg)
-        event.app.clipboard.set_text(text)
+        buffer = event.current_buffer
+        count = min(
+            event.arg or 1,
+            len(buffer.document.current_line_after_cursor),
+        )
+        if count:
+            text = buffer.delete(count=count)
+            event.app.clipboard.set_text(text)
         event.app.vi_state.input_mode = InputMode.INSERT
 
     @kb.add("x", filter=vi_navigation_mode)
@@ -821,22 +1409,45 @@ def create_key_bindings(editor):
         'word' forward. 'cw', 'dw': Delete/change one word.
         """
         document = event.current_buffer.document
+        operator_key = _operator_key(event)
         if document.current_char in ("\n", ""):
+            if operator_key == "c":
+                return TextObject(0)
             return None
 
         text = document.text
         pos = document.cursor_position
-        new_pos = w_forward(text, pos, count=event.arg)
+        count = event.arg or 1
+        new_pos = w_forward(text, pos, count=count)
+
+        # On whitespace, cw/cW changes only the whitespace, like Vim.
+        if operator_key == "c" and document.current_char.isspace():
+            end = pos
+            while end < len(text) and text[end] != "\n" and text[end].isspace():
+                end += 1
+            return TextObject(end - pos)
 
         # cw: behaves like ce (stop at end of word, not beginning of next)
-        if event.app.vi_state.operator_event.key_sequence[0].key == "c":
-            end = e_forward(text, pos, count=event.arg)
+        if operator_key == "c":
+            if count == 1 and (
+                pos + 1 >= len(text)
+                or _char_class(text[pos], False) != _char_class(text[pos + 1], False)
+            ):
+                end = pos
+            else:
+                end = e_forward(text, pos, count=count)
             return TextObject(end - pos, type=TextObjectType.INCLUSIVE)
 
         end = new_pos - pos
+        if (
+            operator_key == "d"
+            and new_pos == len(text) - 1
+            and "\n" not in text[pos:new_pos]
+        ):
+            end = len(text) - pos
 
         # dw: remove word and trailing spaces on the same line
-        if event.app.vi_state.operator_event.key_sequence[0].key == "d":
+        if operator_key == "d":
             c = document._get_char_relative_to_cursor(end)
             while c != "\n" and c.isspace():
                 end += 1
@@ -850,22 +1461,44 @@ def create_key_bindings(editor):
         'WORD' forward. 'cW', 'dW': Delete/change one WORD.
         """
         document = event.current_buffer.document
+        operator_key = _operator_key(event)
         if document.current_char in ("\n", ""):
+            if operator_key == "c":
+                return TextObject(0)
             return None
 
         text = document.text
         pos = document.cursor_position
-        new_pos = w_forward(text, pos, count=event.arg, big_word=True)
+        count = event.arg or 1
+        new_pos = w_forward(text, pos, count=count, big_word=True)
 
         # cW: behaves like cE
-        if event.app.vi_state.operator_event.key_sequence[0].key == "c":
-            end = e_forward(text, pos, count=event.arg, big_word=True)
+        if operator_key == "c" and document.current_char.isspace():
+            end = pos
+            while end < len(text) and text[end] != "\n" and text[end].isspace():
+                end += 1
+            return TextObject(end - pos)
+
+        if operator_key == "c":
+            if count == 1 and (
+                pos + 1 >= len(text)
+                or _char_class(text[pos], True) != _char_class(text[pos + 1], True)
+            ):
+                end = pos
+            else:
+                end = e_forward(text, pos, count=count, big_word=True)
             return TextObject(end - pos, type=TextObjectType.INCLUSIVE)
 
         end = new_pos - pos
+        if (
+            operator_key == "d"
+            and new_pos == len(text) - 1
+            and "\n" not in text[pos:new_pos]
+        ):
+            end = len(text) - pos
 
         # dW: remove WORD and trailing spaces on the same line
-        if event.app.vi_state.operator_event.key_sequence[0].key == "d":
+        if operator_key == "d":
             c = document._get_char_relative_to_cursor(end)
             while c != "\n" and c.isspace():
                 end += 1
@@ -879,7 +1512,7 @@ def create_key_bindings(editor):
         buf = event.current_buffer
         text = buf.document.text
         pos = buf.document.cursor_position
-        buf.cursor_position = w_forward(text, pos, count=event.arg)
+        buf.cursor_position = w_forward(text, pos, count=event.arg or 1)
 
     @kb.add("w", filter=vi_selection_mode)
     def _w_selection(event: E) -> None:
@@ -887,7 +1520,7 @@ def create_key_bindings(editor):
         buf = event.current_buffer
         text = buf.document.text
         pos = buf.document.cursor_position
-        buf.cursor_position = w_forward(text, pos, count=event.arg)
+        buf.cursor_position = w_forward(text, pos, count=event.arg or 1)
 
     @kb.add("W", filter=in_navigation_mode)
     def _W_move(event: E) -> None:
@@ -895,7 +1528,9 @@ def create_key_bindings(editor):
         buf = event.current_buffer
         text = buf.document.text
         pos = buf.document.cursor_position
-        buf.cursor_position = w_forward(text, pos, count=event.arg, big_word=True)
+        buf.cursor_position = w_forward(
+            text, pos, count=event.arg or 1, big_word=True
+        )
 
     @kb.add("W", filter=vi_selection_mode)
     def _W_selection(event: E) -> None:
@@ -903,14 +1538,16 @@ def create_key_bindings(editor):
         buf = event.current_buffer
         text = buf.document.text
         pos = buf.document.cursor_position
-        buf.cursor_position = w_forward(text, pos, count=event.arg, big_word=True)
+        buf.cursor_position = w_forward(
+            text, pos, count=event.arg or 1, big_word=True
+        )
 
     @text_object("b")
     def _word_backward(event: E) -> TextObject:
         """'b': Move one word backward."""
         text = event.current_buffer.document.text
         pos = event.current_buffer.document.cursor_position
-        new_pos = b_backward(text, pos, count=event.arg)
+        new_pos = b_backward(text, pos, count=event.arg or 1)
         return TextObject(new_pos - pos)
 
     @text_object("B")
@@ -918,7 +1555,9 @@ def create_key_bindings(editor):
         """'B': Move one WORD backward."""
         text = event.current_buffer.document.text
         pos = event.current_buffer.document.cursor_position
-        new_pos = b_backward(text, pos, count=event.arg, big_word=True)
+        new_pos = b_backward(
+            text, pos, count=event.arg or 1, big_word=True
+        )
         return TextObject(new_pos - pos)
 
     @text_object("e")
@@ -926,7 +1565,7 @@ def create_key_bindings(editor):
         """'e': End of word."""
         text = event.current_buffer.document.text
         pos = event.current_buffer.document.cursor_position
-        new_pos = e_forward(text, pos, count=event.arg)
+        new_pos = e_forward(text, pos, count=event.arg or 1)
         return TextObject(new_pos - pos, type=TextObjectType.INCLUSIVE)
 
     @text_object("E")
@@ -934,8 +1573,26 @@ def create_key_bindings(editor):
         """'E': End of WORD."""
         text = event.current_buffer.document.text
         pos = event.current_buffer.document.cursor_position
-        new_pos = e_forward(text, pos, count=event.arg, big_word=True)
+        new_pos = e_forward(
+            text, pos, count=event.arg or 1, big_word=True
+        )
         return TextObject(new_pos - pos, type=TextObjectType.INCLUSIVE)
+
+    @text_object("$", no_move_handler=True)
+    def _dollar(event: E) -> TextObject:
+        """Delete/change through the end of one or more lines."""
+        buff = event.current_buffer
+        count = int(event.arg or 1)
+        row = buff.document.cursor_position_row
+        target_row = min(row + count - 1, len(buff.document.lines) - 1)
+        line_start = buff.document.translate_row_col_to_index(target_row, 0)
+        line_end = line_start + len(buff.document.lines[target_row])
+        text_object = TextObject(
+            line_end - buff.cursor_position,
+            type=TextObjectType.EXCLUSIVE,
+        )
+        text_object._line_end_count = count
+        return text_object
 
     @text_object("f", Keys.Any)
     def _find_next_occurrence(event: E) -> TextObject:

@@ -8,6 +8,7 @@ from prompt_toolkit.key_binding.key_processor import (
     KeyPress,
     _Flush,
 )
+from prompt_toolkit.key_binding.vi_state import InputMode
 
 from .key_bindings import get_operator_func, operator_in_selection
 
@@ -75,8 +76,22 @@ class VimKeyProcessor(KeyProcessor):
                 self.reset()
                 self.empty_queue()
                 raise
-            if key_press.key not in ("C", "D"):
+            if self._editor._skip_next_edit_append:
+                self._editor._skip_next_edit_append = False
+            elif self._editor._skip_current_edit_key:
+                self._editor._skip_current_edit_key = False
+                if not (
+                    self._editor._last_edit_command
+                    and getattr(
+                        self._editor._last_edit_command[-1], "data", None
+                    )
+                    == key_press.data
+                ):
+                    self._editor.append_edit_command(key_press)
+            else:
                 self._editor.append_edit_command(key_press)
+            if self._editor._finish_edit_command_after_key:
+                self._editor.finish_edit_command()
 
             if not is_flush and not is_cpr:
                 self.after_key_press.fire()
@@ -96,13 +111,20 @@ class VimKeyProcessor(KeyProcessor):
 
         local_handler = self._local_bindings.get(handler)
         if local_handler is None:
+            original_save_before = handler.save_before
+
+            def save_before(event):
+                if self._editor._in_edit_command:
+                    return False
+                return original_save_before(event)
+
             local_handler = Binding(
                 keys=handler.keys,
                 handler=custom_handler,
                 filter=handler.filter,
                 eager=handler.eager,
                 is_global=handler.is_global,
-                save_before=lambda event: False,
+                save_before=save_before,
                 record_in_macro=handler.record_in_macro,
             )
             self._local_bindings[handler] = local_handler
@@ -118,4 +140,14 @@ class VimKeyProcessor(KeyProcessor):
             operator_func = get_operator_func(key_sequence)
             if operator_func is not None:
                 get_app().vi_state.operator_func = operator_func
-            self._editor.start_edit_command(event)
+            if key_sequence[-1].data != "y":
+                self._editor.start_edit_command(event)
+        elif (
+            handler_name == "_apply_operator_to_text_object"
+            and self._editor._in_edit_command
+            and get_app().vi_state.input_mode != InputMode.INSERT
+        ):
+            vi_state = get_app().vi_state
+            vi_state.operator_event = None
+            vi_state.operator_register = None
+            self._editor._finish_edit_command_after_key = True

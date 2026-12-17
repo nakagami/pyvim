@@ -63,8 +63,20 @@ def create_text_object_decorator(
                 # `vi_waiting_for_text_object_mode` filter state.)
                 operator_func = vi_state.operator_func
 
-                if text_obj is not None and operator_func is not None:
-                    operator_func(event, text_obj)
+                if operator_func is not None:
+                    if text_obj is not None:
+                        operator_func(event, text_obj)
+                    else:
+                        vi_state.operator_func = None
+                        vi_state.operator_event = None
+                        vi_state.operator_arg = None
+                        vi_state.operator_register = None
+                        editor = getattr(
+                            event.app.key_processor, "_editor", None
+                        )
+                        if editor is not None:
+                            editor._pending_register_operator = None
+                            editor._finish_edit_command_after_key = True
 
                 # Clear operator.
                 event.app.vi_state.operator_func = None
